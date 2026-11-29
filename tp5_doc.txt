@@ -1,0 +1,911 @@
+
+TP 5 – Widget d'écran d'accueil natif (Jetpack Glance) depuis Flutter
+Présentation
+À la fin de ce TP, la dernière mesure de votre projet s'affichera dans un widget sur l'écran d'accueil du téléphone, sans ouvrir l'application. Le widget passe au rouge quand le seuil est dépassé et se met à jour tout seul, même application fermée.
+C'est la seule partie de ce TP que votre app Flutter ne peut pas faire seule : l'interface d'un widget s'écrit obligatoirement en natif.
+Déroulé de la séance
+Règle d'or (rappel du TP 3) : après chaque modification du code Kotlin, du Manifest ou d'un fichier XML, arrêtez l'application et relancez flutter run. Le hot reload ne recharge que le Dart, et ne met jamais à jour le widget.
+Partie 1 – Comprendre (10 min)
+1.1 Un widget n'est pas dessiné par votre application
+Un widget d'écran d'accueil est affiché par le launcher (l'application « écran d'accueil » du téléphone), dans son processus, pas dans le vôtre. Votre application ne lui envoie qu'une description de l'interface, appelée RemoteViews : « une colonne, un texte de 28 sp, un fond rouge ». Le launcher la dessine lui-même.
+Conséquence pour Flutter : son moteur dessine chaque pixel dans une surface qui lui appartient. Il ne peut pas produire de RemoteViews. Aucune ligne de Dart ne peut dessiner un widget d'écran d'accueil.
+Et le plugin home_widget ? Il existe et il est utile, mais lisez sa documentation : l'interface du widget s'écrit en XML ou en Kotlin (Glance), dans le dossier android/. Le plugin ne fait que transporter les données. C'est exactement ce que vous allez écrire vous-même dans ce TP.
+1.2 Glance : du Compose… qui n'en est pas tout à fait
+Écrire des RemoteViews à la main est pénible. Jetpack Glance permet de décrire le widget avec une syntaxe proche de Compose, puis le traduit en RemoteViews.
+Piège n° 1 du TP : Android Studio propose souvent l'import androidx.compose…. Dans un widget, les composants (Text, Column, Row, Box, Button…) et GlanceModifier doivent venir de androidx.glance… ; seuls @Composable, dp et sp restent ceux de Compose. Sinon le widget affiche « Impossible de charger le widget ».
+1.3 Où vit la donnée affichée ?
+Le widget n'a pas de ViewModel. Sa donnée est stockée dans un état propre à chaque widget posé, géré par Glance dans un fichier DataStore Preferences (des paires clé → valeur). Vous retrouverez DataStore au TP 6.
+Trois acteurs peuvent écrire cet état, puis demander au widget de se redessiner :
+
+qui écrit l'état du widget et qui le dessine
+Les trois acteurs passent par WidgetMaj.enregistrer(). Glance traduit ensuite le widget en RemoteViews, que le launcher dessine dans son propre processus.
+Vérifiez votre compréhension
+Pourquoi le hot reload ne change-t-il jamais le widget ?
+Quelle est la différence entre un import androidx.compose.material3.Text et androidx.glance.text.Text ?
+Qui exécute le code de dessin du widget : votre application ou le launcher ?
+Partie 2 – Préparer le projet (15 min)
+2.1 Créer le projet Flutter
+flutter create --org com.example --platforms android tp5_widget
+cd tp5_widget
+Ouvrez le dossier tp5_widget/android dans Android Studio (pas le dossier racine) : c'est là que vous écrirez le Kotlin. Laissez la synchronisation Gradle se terminer.
+2.2 Activer le compilateur Compose
+Glance utilise des fonctions @Composable : il faut le plugin Compose de Kotlin. Il exige Kotlin 2.0 ou plus.
+android/settings.gradle.kts, dans le bloc plugins, ajoutez une ligne avec la même version que la ligne org.jetbrains.kotlin.android déjà présente :
+plugins {
+    id("dev.flutter.flutter-plugin-loader") version "1.0.0"
+    id("com.android.application") version "…" apply false           // ne pas toucher
+    id("org.jetbrains.kotlin.android") version "2.1.0" apply false   // votre version
+    id("org.jetbrains.kotlin.plugin.compose") version "2.1.0" apply false // ← AJOUT, même version
+}
+Si la version de kotlin.android commence par 1., remplacez-la par 2.1.0 sur les deux lignes.
+2.3 Dépendances et configuration
+android/app/build.gradle.kts :
+plugins {
+    id("com.android.application")
+    id("kotlin-android")
+    id("org.jetbrains.kotlin.plugin.compose")   // ← AJOUT
+    id("dev.flutter.flutter-gradle-plugin")
+}
+
+android {
+    // … namespace, compileSdk, etc. : ne pas toucher
+    defaultConfig {
+        // …
+        minSdk = 24                              // ← au lieu de flutter.minSdkVersion
+    }
+    buildFeatures {
+        compose = true                           // ← AJOUT
+    }
+}
+
+dependencies {
+    implementation("androidx.glance:glance-appwidget:1.2.0")
+    implementation("androidx.glance:glance-material3:1.2.0")
+    implementation("androidx.datastore:datastore-preferences:1.2.1")
+    implementation("androidx.work:work-runtime-ktx:2.12.0")
+}
+Cliquez sur Sync Now. Les versions ont été vérifiées en novembre 2026 : Glance 1.2.0, DataStore 1.2.1, WorkManager 2.12.0.
+2.4 Premier lancement
+flutter run
+L'application compteur de Flutter doit s'afficher.
+Point de contrôle : la synchronisation Gradle passe sans erreur et l'application démarre. Sinon, voir Erreurs fréquentes (lignes 1 et 2).
+Étape 1 – Premier widget statique (25 min)
+Objectif : poser sur l'écran d'accueil un widget qui affiche « Capteur — °C ». Il faut quatre éléments, et l'oubli d'un seul fait disparaître le widget de la liste.
+Les fichiers Kotlin vont dans android/app/src/main/kotlin/com/example/tp5_widget/, à côté de MainActivity.kt.
+1.a Le widget
+MesureWidget.kt
+package com.example.tp5_widget
+
+import android.content.Context
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.glance.GlanceId
+import androidx.glance.GlanceModifier
+import androidx.glance.GlanceTheme
+import androidx.glance.appwidget.GlanceAppWidget
+import androidx.glance.appwidget.cornerRadius
+import androidx.glance.appwidget.provideContent
+import androidx.glance.background
+import androidx.glance.layout.Column
+import androidx.glance.layout.fillMaxSize
+import androidx.glance.layout.padding
+import androidx.glance.text.FontWeight
+import androidx.glance.text.Text
+import androidx.glance.text.TextStyle
+
+class MesureWidget : GlanceAppWidget() {
+
+    // Appelée par Glance chaque fois que le widget doit être (re)dessiné
+    override suspend fun provideGlance(context: Context, id: GlanceId) {
+        provideContent {
+            GlanceTheme {
+                Column(
+                    modifier = GlanceModifier
+                        .fillMaxSize()
+                        .background(GlanceTheme.colors.widgetBackground)
+                        .cornerRadius(16.dp)
+                        .padding(12.dp)
+                ) {
+                    Text(
+                        "Capteur",
+                        style = TextStyle(color = GlanceTheme.colors.onSurface, fontSize = 14.sp)
+                    )
+                    Text(
+                        "— °C",
+                        style = TextStyle(
+                            color = GlanceTheme.colors.onSurface,
+                            fontSize = 28.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    )
+                }
+            }
+        }
+    }
+}
+Remarquez : dp et sp viennent de Compose, mais Column, Text, TextStyle et GlanceModifier viennent tous de androidx.glance.
+1.b Le récepteur
+MesureWidgetReceiver.kt
+package com.example.tp5_widget
+
+import androidx.glance.appwidget.GlanceAppWidget
+import androidx.glance.appwidget.GlanceAppWidgetReceiver
+
+// Fait le lien entre le launcher (qui envoie des broadcasts) et notre widget Glance
+class MesureWidgetReceiver : GlanceAppWidgetReceiver() {
+    override val glanceAppWidget: GlanceAppWidget = MesureWidget()
+}
+1.c La fiche du widget
+Créez le dossier android/app/src/main/res/xml/ puis le fichier mesure_widget_info.xml :
+<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="110dp"
+    android:minHeight="110dp"
+    android:targetCellWidth="2"
+    android:targetCellHeight="2"
+    android:resizeMode="horizontal|vertical"
+    android:widgetCategory="home_screen"
+    android:initialLayout="@layout/glance_default_loading_layout"
+    android:updatePeriodMillis="0" />
+targetCellWidth/Height : taille proposée sur la grille (2 × 2 cases, Android 12+).
+initialLayout : écran « chargement… » fourni par Glance, affiché avant le premier dessin.
+updatePeriodMillis="0" : on désactive la mise à jour automatique du système (minimum 30 min et peu fiable). L'étape 4 la confie à WorkManager.
+1.d La déclaration dans le Manifest
+android/app/src/main/AndroidManifest.xml, dans <application>, après la balise </activity> :
+<receiver
+    android:name=".MesureWidgetReceiver"
+    android:exported="true">
+    <intent-filter>
+        <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+    </intent-filter>
+    <meta-data
+        android:name="android.appwidget.provider"
+        android:resource="@xml/mesure_widget_info" />
+</receiver>
+exported="true" est obligatoire : c'est le launcher, une autre application, qui envoie les broadcasts au récepteur.
+1.e Tester
+Arrêtez l'app, relancez flutter run.
+Revenez à l'écran d'accueil, appui long sur une zone vide, puis Widgets.
+Cherchez tp5_widget, faites glisser le widget sur l'écran.
+Point de contrôle : le widget affiche « Capteur » et « — °C » sur un fond aux couleurs du thème. Essayez de le redimensionner.
+Question : retirez la ligne <receiver …> du Manifest et relancez. Que devient le widget ? Remettez la ligne.
+Étape 2 – Flutter envoie la mesure : widget/maj (35 min)
+Objectif : un curseur dans l'app Flutter simule la valeur reçue de Firebase ; un bouton l'envoie au widget, qui l'affiche avec l'heure.
+Le chemin de la donnée :
+Dart appelle mettreAJour sur le canal widget/maj.
+Kotlin écrit la valeur dans l'état de chaque widget posé.
+Kotlin appelle updateAll() : Glance redessine les widgets.
+Le widget lit son état avec currentState() et affiche la valeur.
+2.a L'état du widget
+Nouveau fichier WidgetEtat.kt :
+package com.example.tp5_widget
+
+import android.content.Context
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.glance.appwidget.GlanceAppWidgetManager
+import androidx.glance.appwidget.state.updateAppWidgetState
+import androidx.glance.appwidget.updateAll
+
+// Les clés de l'état (comme les noms de colonnes d'une table)
+object CleWidget {
+    val TITRE = stringPreferencesKey("titre")
+    val VALEUR = floatPreferencesKey("valeur")
+    val UNITE = stringPreferencesKey("unite")
+    val SEUIL = floatPreferencesKey("seuil")
+    val HEURE = longPreferencesKey("heure")
+}
+
+object WidgetMaj {
+
+    // Combien de widgets sont posés sur l'écran d'accueil ?
+    suspend fun nombre(context: Context): Int =
+        GlanceAppWidgetManager(context).getGlanceIds(MesureWidget::class.java).size
+
+    // Écrit la mesure dans l'état de chaque widget, puis les redessine.
+    // Un paramètre null = on garde l'ancienne valeur.
+    suspend fun enregistrer(
+        context: Context,
+        valeur: Double,
+        titre: String? = null,
+        unite: String? = null,
+        seuil: Double? = null
+    ): Int {
+        val ids = GlanceAppWidgetManager(context).getGlanceIds(MesureWidget::class.java)
+        ids.forEach { id ->
+            updateAppWidgetState(context, id) { prefs ->
+                prefs[CleWidget.VALEUR] = valeur.toFloat()
+                prefs[CleWidget.HEURE] = System.currentTimeMillis()
+                if (titre != null) prefs[CleWidget.TITRE] = titre
+                if (unite != null) prefs[CleWidget.UNITE] = unite
+                if (seuil != null) prefs[CleWidget.SEUIL] = seuil.toFloat()
+            }
+        }
+        MesureWidget().updateAll(context)   // sans cette ligne, rien ne change à l'écran
+        return ids.size
+    }
+}
+Chaque widget posé a son propre état (un fichier DataStore par widget), d'où la boucle sur ids.
+updateAppWidgetState et updateAll sont des fonctions suspend : elles lisent et écrivent un fichier, il faut une coroutine.
+2.b Le widget lit son état
+Dans MesureWidget.kt, remplacez la classe par :
+class MesureWidget : GlanceAppWidget() {
+
+    override suspend fun provideGlance(context: Context, id: GlanceId) {
+        provideContent {
+            val prefs = currentState<Preferences>()          // l'état de CE widget
+            val titre = prefs[CleWidget.TITRE] ?: "Capteur"
+            val valeur = prefs[CleWidget.VALEUR]               // null tant que rien n'est reçu
+            val unite = prefs[CleWidget.UNITE] ?: ""
+            val heure = prefs[CleWidget.HEURE]
+            GlanceTheme {
+                Contenu(titre, valeur, unite, heure)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Contenu(titre: String, valeur: Float?, unite: String, heure: Long?) {
+    val couleur = GlanceTheme.colors.onSurface
+    Column(
+        modifier = GlanceModifier
+            .fillMaxSize()
+            .background(GlanceTheme.colors.widgetBackground)
+            .cornerRadius(16.dp)
+            .padding(12.dp)
+    ) {
+        Text(titre, style = TextStyle(color = couleur, fontSize = 14.sp))
+        Text(
+            if (valeur == null) "—" else "%.1f %s".format(valeur, unite),
+            style = TextStyle(color = couleur, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+        )
+        Text(
+            if (heure == null) "en attente" else "à " + formatHeure(heure),
+            style = TextStyle(color = couleur, fontSize = 12.sp)
+        )
+    }
+}
+
+private fun formatHeure(ms: Long): String =
+    SimpleDateFormat("HH:mm", Locale.FRANCE).format(Date(ms))
+Imports à ajouter :
+import androidx.compose.runtime.Composable
+import androidx.datastore.preferences.core.Preferences
+import androidx.glance.currentState
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+2.c Le canal côté Kotlin
+Remplacez MainActivity.kt :
+package com.example.tp5_widget
+
+import androidx.glance.appwidget.GlanceAppWidgetManager
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+
+class MainActivity : FlutterActivity() {
+
+    // Portée de coroutines liée à l'activité, annulée dans onDestroy (cours Ch.2)
+    private val scope = MainScope()
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "widget/maj")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "mettreAJour" -> {
+                        val valeur = call.argument<Double>("valeur")
+                        if (valeur == null) {
+                            result.error("ARGUMENT", "valeur manquante", null)
+                        } else {
+                            scope.launch {
+                                val n = WidgetMaj.enregistrer(
+                                    applicationContext, valeur,
+                                    titre = call.argument<String>("titre"),
+                                    unite = call.argument<String>("unite"),
+                                    seuil = call.argument<Double>("seuil")
+                                )
+                                result.success(n)      // nombre de widgets mis à jour
+                            }
+                        }
+                    }
+                    "nombreWidgets" -> scope.launch {
+                        result.success(WidgetMaj.nombre(applicationContext))
+                    }
+                    "epingler" -> scope.launch {
+                        // Propose à l'utilisateur d'ajouter le widget (Android 8+, selon le launcher)
+                        val ok = GlanceAppWidgetManager(applicationContext)
+                            .requestPinGlanceAppWidget(MesureWidgetReceiver::class.java)
+                        result.success(ok)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+}
+Pourquoi MainScope() ? Le gestionnaire du canal n'est pas une fonction suspend. On lance donc une coroutine sur le thread principal ; result.success() doit justement être appelé sur ce thread.
+2.d Le côté Flutter
+Remplacez lib/main.dart :
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+void main() => runApp(const MaterialApp(
+      debugShowCheckedModeBanner: false,
+      home: PageWidget(),
+    ));
+
+/// Tous les appels vers le code Kotlin du widget
+class CanalWidget {
+  static const _canal = MethodChannel('widget/maj');
+
+  static Future<int> mettreAJour({
+    required double valeur, // toujours un double (voir Erreurs fréquentes)
+    String? titre,
+    String? unite,
+    double? seuil,
+  }) async {
+    final n = await _canal.invokeMethod<int>('mettreAJour', {
+      'valeur': valeur,
+      'titre': titre,
+      'unite': unite,
+      'seuil': seuil,
+    });
+    return n ?? 0;
+  }
+
+  static Future<int> nombreWidgets() async =>
+      await _canal.invokeMethod<int>('nombreWidgets') ?? 0;
+
+  static Future<bool> epingler() async =>
+      await _canal.invokeMethod<bool>('epingler') ?? false;
+}
+
+class PageWidget extends StatefulWidget {
+  const PageWidget({super.key});
+  @override
+  State<PageWidget> createState() => _PageWidgetState();
+}
+
+class _PageWidgetState extends State<PageWidget> {
+  double _valeur = 34;
+  double _seuil = 38;
+  int _nbWidgets = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _compter();
+  }
+
+  Future<void> _compter() async {
+    final n = await CanalWidget.nombreWidgets();
+    setState(() => _nbWidgets = n);
+  }
+
+  void _message(String texte) =>
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(texte)));
+
+  Future<void> _envoyer() async {
+    try {
+      final n = await CanalWidget.mettreAJour(
+        titre: 'Ruche · température',
+        valeur: _valeur,
+        unite: '°C',
+        seuil: _seuil,
+      );
+      setState(() => _nbWidgets = n);
+      _message(n == 0 ? "Aucun widget sur l'écran d'accueil" : 'Envoyé à $n widget(s)');
+    } on PlatformException catch (e) {
+      _message('Erreur ${e.code} : ${e.message}');
+    }
+  }
+
+  Future<void> _epingler() async {
+    final ok = await CanalWidget.epingler();
+    if (!ok) _message('Ajout automatique non pris en charge : ajoutez-le à la main');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('TP 5 – Widget natif'),
+        actions: [IconButton(onPressed: _compter, icon: const Icon(Icons.refresh))],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Text("Widgets sur l'écran d'accueil : $_nbWidgets"),
+          const SizedBox(height: 8),
+          OutlinedButton(onPressed: _epingler, child: const Text('Ajouter le widget')),
+          const Divider(height: 32),
+          Text('Mesure simulée : ${_valeur.toStringAsFixed(1)} °C'),
+          Slider(
+            value: _valeur, min: 20, max: 50, divisions: 60,
+            onChanged: (v) => setState(() => _valeur = v),
+          ),
+          Text("Seuil d'alerte : ${_seuil.round()} °C"),
+          Slider(
+            value: _seuil, min: 20, max: 50, divisions: 30,
+            onChanged: (v) => setState(() => _seuil = v),
+          ),
+          const SizedBox(height: 8),
+          FilledButton(onPressed: _envoyer, child: const Text('Envoyer au widget')),
+        ],
+      ),
+    );
+  }
+}
+2.e Tester
+Arrêtez l'app, relancez flutter run.
+Touchez Ajouter le widget (ou ajoutez-le à la main comme à l'étape 1).
+Réglez la mesure à 36,5 °C, touchez Envoyer au widget, puis revenez à l'écran d'accueil.
+Point de contrôle : le widget affiche « Ruche · température », « 36,5 °C » et l'heure de l'envoi. Posez un deuxième widget : le message indique « Envoyé à 2 widget(s) ».
+Question : supprimez tous les widgets, touchez Envoyer, puis reposez un widget. Qu'affiche-t-il ? Pourquoi la valeur envoyée a-t-elle été perdue ?
+Étape 3 – Interactions : alerte, clic et rafraîchissement (en autonomie)
+Objectif : trois comportements, chacun avec un outil Glance différent.
+3.a Une source de mesure côté Kotlin
+Pour que ↻ fonctionne sans Flutter, Kotlin doit pouvoir lire une mesure lui-même. Comme au TP 4, la température de la batterie sert de capteur : elle existe sur tous les téléphones. Votre projet la remplacera par sa vraie source (exercice 3).
+Nouveau fichier SourceMesure.kt :
+package com.example.tp5_widget
+
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+
+object SourceMesure {
+
+    // Température de la batterie en °C (le système la donne en dixièmes de degré)
+    fun temperatureBatterie(context: Context): Double? {
+        val etat = context.applicationContext
+            .registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return null
+        val dixiemes = etat.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+        return if (dixiemes == Int.MIN_VALUE) null else dixiemes / 10.0
+    }
+
+    // Lit la mesure et met à jour les widgets (le seuil reste celui envoyé par Flutter)
+    suspend fun lireEtPublier(context: Context) {
+        val t = temperatureBatterie(context) ?: return
+        WidgetMaj.enregistrer(context, t, titre = "Batterie (démo)", unite = "°C")
+    }
+}
+registerReceiver(null, …) ne s'abonne à rien : il renvoie simplement le dernier état de la batterie, que le système garde en mémoire.
+3.b L'action du bouton ↻
+Nouveau fichier RafraichirAction.kt :
+package com.example.tp5_widget
+
+import android.content.Context
+import androidx.glance.GlanceId
+import androidx.glance.action.ActionParameters
+import androidx.glance.appwidget.action.ActionCallback
+
+// Exécutée dans notre application quand on touche ↻, même si elle est fermée
+class RafraichirAction : ActionCallback {
+    override suspend fun onAction(
+        context: Context,
+        glanceId: GlanceId,
+        parameters: ActionParameters
+    ) {
+        SourceMesure.lireEtPublier(context)
+    }
+}
+3.c Le widget avec alerte et clics
+Dans MesureWidget.kt, mettez à jour provideGlance pour calculer l'alerte :
+            val heure = prefs[CleWidget.HEURE]
+            val seuil = prefs[CleWidget.SEUIL]
+            val alerte = valeur != null && seuil != null && valeur >= seuil
+            GlanceTheme {
+                Contenu(titre, valeur, unite, heure, alerte)
+            }
+Puis remplacez la fonction Contenu :
+// Couleurs fixes : identiques en thème clair (day) et sombre (night)
+private val ROUGE = ColorProvider(day = Color(0xFFB3261E), night = Color(0xFFB3261E))
+private val BLANC = ColorProvider(day = Color.White, night = Color.White)
+
+@Composable
+private fun Contenu(titre: String, valeur: Float?, unite: String, heure: Long?, alerte: Boolean) {
+    val fond = if (alerte) ROUGE else GlanceTheme.colors.widgetBackground
+    val couleur = if (alerte) BLANC else GlanceTheme.colors.onSurface
+
+    Column(
+        modifier = GlanceModifier
+            .fillMaxSize()
+            .background(fond)
+            .cornerRadius(16.dp)
+            .padding(12.dp)
+            .clickable(actionStartActivity<MainActivity>())          // clic = ouvrir l'app
+    ) {
+        Text(titre, style = TextStyle(color = couleur, fontSize = 14.sp))
+        Text(
+            if (valeur == null) "—" else "%.1f %s".format(valeur, unite),
+            style = TextStyle(color = couleur, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+        )
+        Spacer(GlanceModifier.defaultWeight())                        // pousse la ligne en bas
+        Row(
+            modifier = GlanceModifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                when {
+                    alerte -> "ALERTE"
+                    heure == null -> "en attente"
+                    else -> "à " + formatHeure(heure)
+                },
+                style = TextStyle(color = couleur, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                modifier = GlanceModifier.defaultWeight()
+            )
+            Text(
+                "↻",
+                style = TextStyle(color = couleur, fontSize = 20.sp, fontWeight = FontWeight.Bold),
+                modifier = GlanceModifier
+                    .padding(horizontal = 8.dp)
+                    .clickable(actionRunCallback<RafraichirAction>())  // clic = relire
+            )
+        }
+    }
+}
+Imports à ajouter :
+import androidx.compose.ui.graphics.Color
+import androidx.glance.action.actionStartActivity
+import androidx.glance.action.clickable
+import androidx.glance.appwidget.action.actionRunCallback
+import androidx.glance.color.ColorProvider
+import androidx.glance.layout.Alignment
+import androidx.glance.layout.Row
+import androidx.glance.layout.Spacer
+import androidx.glance.layout.fillMaxWidth
+3.d Tester
+Relancez flutter run. Envoyez 36 °C avec un seuil de 38 °C : fond normal.
+Envoyez 40 °C : le widget passe au rouge avec « ALERTE ».
+Fermez l'app (balayez-la des applications récentes), puis touchez ↻ : le titre devient « Batterie (démo) » avec la température réelle de la batterie.
+Touchez le widget ailleurs que sur ↻ : l'application s'ouvre.
+Pour déclencher l'alerte avec la batterie, simulez une température de 42 °C, puis revenez à la normale :
+adb shell dumpsys battery set temp 420
+adb shell dumpsys battery reset
+Point de contrôle : les quatre comportements fonctionnent, y compris ↻ avec l'app fermée.
+Question : au point 3, l'application était fermée. Quel processus a exécuté RafraichirAction : celui du launcher ou celui de votre app ? Comment le vérifier dans Logcat ?
+Étape 4 – Widget autonome avec WorkManager (en autonomie)
+Objectif : le widget se met à jour tout seul, toutes les 15 minutes environ, même si l'app n'a jamais été rouverte. La planification démarre quand on pose le premier widget et s'arrête quand on retire le dernier.
+Ainsi, aucune tâche ne tourne pour rien quand l'utilisateur n'a pas de widget.
+4.a Le worker
+Nouveau fichier WidgetWorker.kt (même principe qu'au TP 4) :
+package com.example.tp5_widget
+
+import android.content.Context
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import java.util.concurrent.TimeUnit
+
+class WidgetWorker(context: Context, params: WorkerParameters) :
+    CoroutineWorker(context, params) {
+
+    override suspend fun doWork(): Result {
+        SourceMesure.lireEtPublier(applicationContext)
+        return Result.success()
+    }
+
+    companion object {
+        private const val NOM = "maj_widget"
+
+        fun planifier(context: Context) {
+            val requete = PeriodicWorkRequestBuilder<WidgetWorker>(15, TimeUnit.MINUTES).build()
+            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+                NOM, ExistingPeriodicWorkPolicy.KEEP, requete     // KEEP : pas de doublon
+            )
+        }
+
+        fun annuler(context: Context) {
+            WorkManager.getInstance(context).cancelUniqueWork(NOM)
+        }
+    }
+}
+4.b Le récepteur planifie et annule
+Remplacez MesureWidgetReceiver.kt :
+package com.example.tp5_widget
+
+import android.content.Context
+import androidx.glance.appwidget.GlanceAppWidget
+import androidx.glance.appwidget.GlanceAppWidgetReceiver
+
+class MesureWidgetReceiver : GlanceAppWidgetReceiver() {
+
+    override val glanceAppWidget: GlanceAppWidget = MesureWidget()
+
+    // Appelée quand le PREMIER widget est posé
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        WidgetWorker.planifier(context)
+    }
+
+    // Appelée quand le DERNIER widget est retiré
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        WidgetWorker.annuler(context)
+    }
+}
+4.c Tester
+Relancez flutter run.
+Retirez tous les widgets, puis reposez-en un : onEnabled() n'est appelée qu'à la pose du premier.
+Dans Android Studio : App Inspection → Background Task Inspector. Le travail WidgetWorker apparaît avec l'état Enqueued.
+Fermez l'app. Au bout d'environ 15 minutes, l'heure affichée par le widget change.
+Retirez le widget : le travail passe à l'état Cancelled.
+Pourquoi « environ » 15 minutes ? 15 min est le minimum imposé par WorkManager. En mode Doze, le système regroupe les réveils et peut retarder l'exécution. Pour un widget, c'est acceptable ; pour une alerte urgente, c'est le service au premier plan du TP 4.
+Point de contrôle : le travail apparaît dans l'inspecteur après la pose du widget et disparaît après son retrait.
+Question : un ESP32 envoie une mesure toutes les 5 secondes. Pourquoi ne pas mettre à jour le widget toutes les 5 secondes ? Citez deux raisons.
+Erreurs fréquentes
+Exercices
+Exercice 1 – Un widget qui s'adapte à sa taille
+En 1 × 1 case, le widget ne doit afficher que la valeur ; en 4 × 1, le titre, la valeur et le seuil sur une ligne.
+Piste : dans MesureWidget, déclarez override val sizeMode = SizeMode.Responsive(setOf(PETIT, LARGE)) avec deux DpSize, puis lisez LocalSize.current dans Contenu.
+Exercice 2 – Brancher votre app Flutter sur le widget
+Dans votre app de projet, appelez CanalWidget.mettreAJour à chaque nouvelle valeur reçue de Firebase. Exemple avec Realtime Database :
+FirebaseDatabase.instance.ref('capteurs/ruche/temperature').onValue.listen((event) {
+  final v = (event.snapshot.value as num?)?.toDouble();
+  if (v != null) {
+    CanalWidget.mettreAJour(titre: 'Ruche', valeur: v, unite: '°C', seuil: 38);
+  }
+});
+Copiez les fichiers Kotlin, le XML et la déclaration du Manifest dans le dossier android/ de votre projet. Limite : le widget n'est mis à jour que tant que l'app est ouverte. L'exercice 3 lève cette limite.
+Exercice 3 (bonus) – Le worker lit Firebase lui-même
+Realtime Database répond aussi en REST : ajouter .json au chemin renvoie la valeur, sans SDK. Remplacez la batterie dans SourceMesure :
+suspend fun lireFirebase(): Double? = withContext(Dispatchers.IO) {
+    val url = URL("https://VOTRE-PROJET-default-rtdb.europe-west1.firebasedatabase.app/capteurs/ruche/temperature.json")
+    val connexion = url.openConnection() as HttpURLConnection
+    try {
+        connexion.connectTimeout = 5000
+        connexion.readTimeout = 5000
+        if (connexion.responseCode != 200) return@withContext null
+        connexion.inputStream.bufferedReader().readText().trim().toDoubleOrNull()
+    } finally {
+        connexion.disconnect()
+    }
+}
+Copiez l'URL exacte de votre base depuis la console Firebase.
+Ajoutez <uses-permission android:name="android.permission.INTERNET" /> dans src/main/AndroidManifest.xml : Flutter ne la déclare que pour le mode debug.
+Ajoutez au worker une contrainte réseau : .setConstraints(Constraints(requiredNetworkType = NetworkType.CONNECTED)).
+Les règles de la base doivent autoriser la lecture de ce chemin. Sinon, ajoutez ?auth=<jeton> à l'URL.
+Exercice 4 – Fiche projet (à rendre)
+Pour votre projet IoT, remplissez :
+Questions de compréhension
+Pourquoi une interface Flutter ne peut-elle pas être affichée dans un widget d'écran d'accueil ?
+Citez deux différences entre Jetpack Compose et Jetpack Glance.
+Où est stockée la valeur affichée par le widget ? Pourquoi chaque widget posé a-t-il son propre état ?
+Pourquoi updateAppWidgetState et updateAll doivent-ils être appelés dans une coroutine ?
+Pourquoi planifier le worker dans onEnabled() plutôt qu'au démarrage de l'app ?
+Pourquoi updatePeriodMillis vaut-il 0 dans la fiche du widget ?
+Livrables
+☐ Le projet tp5_widget qui fonctionne jusqu'à l'étape 2 incluse (étapes 3 et 4 en bonus)
+☐ Les réponses aux questions des étapes et aux questions de compréhension
+☐ La fiche projet de l'exercice 4
+☐ Bonus : une capture du widget de votre projet sur l'écran d'accueil (exercice 2 ou 3)
+Tests et grille d'évaluation
+Cette fiche sert à tester le TP de bout en bout et à évaluer chaque étudiant en 5 minutes de démo. Appareil de référence : émulateur API 31+ ou téléphone Samsung.
+Procédure de test
+L'identifiant du job (test 9) s'obtient avec adb shell dumpsys jobscheduler | grep tp5_widget. Sans cette commande, la mise à jour arrive dans les 15 à 30 min : 15 min est le minimum de WorkManager.
+Selon le téléphone
+Émulateur, Samsung : tous les tests passent, y compris app balayée. Pour l'alerte batterie : adb shell dumpsys battery set temp 420, puis adb shell dumpsys battery reset.
+Infinix, Tecno, itel (XOS) : la commande dumpsys battery set temp est souvent ignorée ; envoyez plutôt un seuil bas (20 °C) puis touchez ↻. Après un balayage, XOS tue l'application : verrouillez-la dans les récents, mettez la batterie sur « Aucune restriction » et activez le démarrage automatique. Sinon, testez avec l'application en arrière-plan (bouton Accueil).
+Réglages par marque : dontkillmyapp.com.
+Contrôle rapide du code
+☐ <receiver … exported="true"> et sa meta-data dans le Manifest
+☐ updatePeriodMillis="0" dans le XML du widget
+☐ Imports androidx.glance… (et non androidx.compose…) dans le widget
+☐ Canal "widget/maj" identique dans MainActivity.kt et main.dart
+☐ Valeur envoyée en double côté Dart (.toDouble())
+☐ updateAppWidgetState puis updateAll() dans une coroutine
+Barème indicatif (sur 20)
+Annexe – Fichiers complets
+Arborescence finale
+tp5_widget/
+├── lib/main.dart                                   (étape 2.d)
+└── android/
+    ├── settings.gradle.kts                         (partie 2.2)
+    └── app/
+        ├── build.gradle.kts                        (partie 2.3)
+        └── src/main/
+            ├── AndroidManifest.xml                 (étape 1.d)
+            ├── res/xml/mesure_widget_info.xml      (étape 1.c)
+            └── kotlin/com/example/tp5_widget/
+                ├── MainActivity.kt                 (étape 2.c)
+                ├── MesureWidget.kt                 (ci-dessous)
+                ├── MesureWidgetReceiver.kt         (étape 4.b)
+                ├── WidgetEtat.kt                   (étape 2.a)
+                ├── SourceMesure.kt                 (étape 3.a)
+                ├── RafraichirAction.kt             (étape 3.b)
+                └── WidgetWorker.kt                 (étape 4.a)
+Tous les fichiers sont donnés en entier dans leur étape, sauf MesureWidget.kt, modifié aux étapes 1, 2 et 3. Voici sa version finale.
+MesureWidget.kt (version finale)
+package com.example.tp5_widget
+
+import android.content.Context
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.datastore.preferences.core.Preferences
+import androidx.glance.GlanceId
+import androidx.glance.GlanceModifier
+import androidx.glance.GlanceTheme
+import androidx.glance.action.actionStartActivity
+import androidx.glance.action.clickable
+import androidx.glance.appwidget.GlanceAppWidget
+import androidx.glance.appwidget.action.actionRunCallback
+import androidx.glance.appwidget.cornerRadius
+import androidx.glance.appwidget.provideContent
+import androidx.glance.background
+import androidx.glance.color.ColorProvider
+import androidx.glance.currentState
+import androidx.glance.layout.Alignment
+import androidx.glance.layout.Column
+import androidx.glance.layout.Row
+import androidx.glance.layout.Spacer
+import androidx.glance.layout.fillMaxSize
+import androidx.glance.layout.fillMaxWidth
+import androidx.glance.layout.padding
+import androidx.glance.text.FontWeight
+import androidx.glance.text.Text
+import androidx.glance.text.TextStyle
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+class MesureWidget : GlanceAppWidget() {
+
+    override suspend fun provideGlance(context: Context, id: GlanceId) {
+        provideContent {
+            val prefs = currentState<Preferences>()
+            val titre = prefs[CleWidget.TITRE] ?: "Capteur"
+            val valeur = prefs[CleWidget.VALEUR]
+            val unite = prefs[CleWidget.UNITE] ?: ""
+            val heure = prefs[CleWidget.HEURE]
+            val seuil = prefs[CleWidget.SEUIL]
+            val alerte = valeur != null && seuil != null && valeur >= seuil
+            GlanceTheme {
+                Contenu(titre, valeur, unite, heure, alerte)
+            }
+        }
+    }
+}
+
+private val ROUGE = ColorProvider(day = Color(0xFFB3261E), night = Color(0xFFB3261E))
+private val BLANC = ColorProvider(day = Color.White, night = Color.White)
+
+@Composable
+private fun Contenu(titre: String, valeur: Float?, unite: String, heure: Long?, alerte: Boolean) {
+    val fond = if (alerte) ROUGE else GlanceTheme.colors.widgetBackground
+    val couleur = if (alerte) BLANC else GlanceTheme.colors.onSurface
+
+    Column(
+        modifier = GlanceModifier
+            .fillMaxSize()
+            .background(fond)
+            .cornerRadius(16.dp)
+            .padding(12.dp)
+            .clickable(actionStartActivity<MainActivity>())
+    ) {
+        Text(titre, style = TextStyle(color = couleur, fontSize = 14.sp))
+        Text(
+            if (valeur == null) "—" else "%.1f %s".format(valeur, unite),
+            style = TextStyle(color = couleur, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+        )
+        Spacer(GlanceModifier.defaultWeight())
+        Row(
+            modifier = GlanceModifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                when {
+                    alerte -> "ALERTE"
+                    heure == null -> "en attente"
+                    else -> "à " + formatHeure(heure)
+                },
+                style = TextStyle(color = couleur, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                modifier = GlanceModifier.defaultWeight()
+            )
+            Text(
+                "↻",
+                style = TextStyle(color = couleur, fontSize = 20.sp, fontWeight = FontWeight.Bold),
+                modifier = GlanceModifier
+                    .padding(horizontal = 8.dp)
+                    .clickable(actionRunCallback<RafraichirAction>())
+            )
+        }
+    }
+}
+
+private fun formatHeure(ms: Long): String =
+    SimpleDateFormat("HH:mm", Locale.FRANCE).format(Date(ms))
+
+
+TABLES
+Institut Supérieur des Études Technologiques de Bizerte	Département Technologies de l'Informatique
+Matière : Atelier Développement Mobile Natif	Classe : SEM3
+Enseignante : Mme Mounira Zouaghi	A.U. 2026/2027
+Durée : 1h30	Nom et prénom : ................................  Groupe : ......
+
+Durée	1h30 en séance (parties 1 et 2, étapes 1 et 2) ; étapes 3 et 4 en autonomie ou pendant le mini-projet
+Prérequis	TP 3 (MethodChannel), TP 4 (WorkManager), coroutines (cours Ch.2), Jetpack Compose (niveau 1)
+Matériel	Android Studio + SDK Flutter, un téléphone Android ou un émulateur API 31+ (les widgets fonctionnent sur l'émulateur)
+Livrable	le projet tp5_widget (étape 2 minimum) + les réponses aux questions de compréhension + la fiche de transfert (exercice 4)
+
+Durée	Partie	Ce que vous obtenez
+10 min	Partie 1 : comprendre	pourquoi un widget est forcément natif, ce qu'est Glance
+15 min	Partie 2 : préparer le projet	un projet tp5_widget configuré pour Glance
+25 min	Étape 1 : premier widget	un widget statique posé sur l'écran d'accueil
+30 min	Étape 2 : widget/maj	Flutter envoie une mesure, le widget l'affiche
+10 min	Exercice 4 : fiche projet	le widget de votre projet IoT
+en autonomie	Étapes 3 et 4	alerte rouge, clic, bouton ↻, mise à jour app fermée (WorkManager)
+
+	Jetpack Compose (niveau 1)	Jetpack Glance (ce TP)
+Qui dessine ?	votre application	le launcher
+Composants	androidx.compose.material3.Text, Column…	androidx.glance.text.Text, androidx.glance.layout.Column…
+Modificateurs	Modifier	GlanceModifier
+Mise à jour	automatique à chaque changement d'état	sur demande : update() ou updateAll()
+Clic	onClick = { … }	une action : ouvrir une activité, lancer un ActionCallback
+
+Élément	Fichier	Rôle
+le widget	MesureWidget.kt	décrit l'interface (Glance)
+le récepteur	MesureWidgetReceiver.kt	reçoit les événements du launcher (ajout, suppression, mise à jour)
+la fiche du widget	res/xml/mesure_widget_info.xml	taille, redimensionnement, catégorie
+la déclaration	AndroidManifest.xml	annonce le widget au système
+
+Comportement	Outil Glance
+fond rouge et « ALERTE » quand la valeur atteint le seuil	une simple condition dans Contenu
+un clic sur le widget ouvre l'application	actionStartActivity<MainActivity>()
+le bouton ↻ relit une mesure sans ouvrir l'app	actionRunCallback<RafraichirAction>()
+
+Événement du launcher	Méthode du récepteur	Ce qu'on fait
+premier widget posé	onEnabled()	planifier le travail périodique
+dernier widget retiré	onDisabled()	annuler le travail
+
+#	Symptôme	Cause	Solution
+1	Gradle : Compose Compiler plugin required ou @Composable invocations…	plugin Compose non appliqué	vérifier les trois ajouts de la partie 2 : settings.gradle.kts, plugins de l'app, buildFeatures { compose = true }
+2	Gradle : erreur de version Kotlin avec plugin.compose	Kotlin 1.x, ou versions différentes sur les deux lignes	même version 2.x pour kotlin.android et kotlin.plugin.compose
+3	Le widget n'apparaît pas dans la liste des widgets	<receiver> absent, mal nommé ou exported="false" ; meta-data mal écrite	relire l'étape 1.d, puis désinstaller l'app et relancer
+4	Le widget affiche « Impossible de charger le widget »	exception dans provideGlance, souvent un import androidx.compose… au lieu de androidx.glance…	lire l'erreur dans Logcat (filtre Glance), corriger les imports
+5	ClassCastException: Integer cannot be cast to Double	Dart a envoyé un int (ex. 35) au lieu d'un double	côté Dart, toujours valeur.toDouble() ; le paramètre required double l'impose
+6	« Envoyé à 0 widget(s) »	aucun widget posé : l'état n'existe que pour les widgets présents	poser un widget, puis renvoyer
+7	La valeur est envoyée mais le widget ne change pas	updateAll() oublié, ou modification Kotlin testée avec le hot reload	vérifier WidgetMaj.enregistrer, arrêter et relancer flutter run
+8	Le travail périodique n'apparaît pas dans l'inspecteur	le widget était déjà posé avant l'ajout de onEnabled()	retirer tous les widgets puis en reposer un
+9	MissingPluginException côté Dart	nom du canal différent des deux côtés	"widget/maj" identique dans MainActivity.kt et main.dart
+
+Question	Votre réponse
+Quelle mesure le widget affiche-t-il ? (nom, unité)	
+Quel seuil déclenche l'alerte rouge ?	
+Qui met à jour le widget : l'app Flutter (exercice 2), le worker (exercice 3), ou les deux ?	
+Que doit faire un clic sur le widget ? ↻ ?	
+Que voit l'utilisateur si Firebase ne répond pas ?	
+
+#	Étape	Action	Résultat attendu
+1	1	Appui long sur l'écran d'accueil → Widgets → tp5_widget	Le widget se pose : « Capteur », « — °C », redimensionnable
+2	2	36,5 °C → Envoyer au widget → retour à l'Accueil	« Ruche · température », « 36,5 °C » et l'heure de l'envoi
+3	2	Poser un 2ᵉ widget, renvoyer	« Envoyé à 2 widget(s) »
+4	2	Retirer tous les widgets, envoyer, reposer un widget	« — » : l'état n'existe que pour les widgets posés
+5	3	Envoyer 40 °C avec un seuil de 38 °C	Fond rouge + « ALERTE »
+6	3	App balayée des récents, toucher ↻	« Batterie (démo) » + température réelle
+7	3	Toucher le widget hors de ↻	L'application s'ouvre
+8	4	Retirer tous les widgets, en reposer un → Background Task Inspector	WidgetWorker à l'état Enqueued
+9	4	adb shell cmd jobscheduler run -f com.example.tp5_widget <id>	L'heure du widget change sans ouvrir l'app
+10	4	Retirer le widget	Le travail passe à Cancelled
+
+Critère	Tests	Points
+Démo étapes 1–2	1 à 4	10
+Questions des étapes et de compréhension (écrit + 2 à l'oral)	—	4
+Fiche projet (exercice 4)	—	3
+Bonus étapes 3–4 ou exercices 2–3	5 à 10	3
